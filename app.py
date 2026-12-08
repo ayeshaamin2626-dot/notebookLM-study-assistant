@@ -1,5 +1,4 @@
-
-StudySpace — an AI study assistant for your PDF documents.
+ an AI study assistant for your PDF documents.
 
 Run:
     streamlit run app.py
