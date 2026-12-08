@@ -1,98 +1,96 @@
-                     "Use headings, explain important terms, and include source page citations.",
-                    st.session_state.chunks,
-                )
-                st.markdown(answer)
-            except Exception as exc:
-                st.error(f"Summary generation failed: {exc}")
+"""
+StudySpace — an AI study assistant for your PDF documents.
 
-with questions_tab:
-    st.subheader("Important questions and answers")
-    question_count = st.slider("Number of questions", 5, 20, 10, key="question_count")
-    question_level = st.selectbox(
-        "Difficulty", ["Mixed", "Easy", "Medium", "Advanced"], key="question_level"
-    )
-    if st.button("Generate questions", type="primary", key="make_questions"):
-        with st.spinner("Preparing questions and answers..."):
-            try:
-                answer = ask_gemini(
-                    gemini_client,
-                    model_name,
-                    f"Create {question_count} important exam-preparation questions with "
-                    f"clear answers. Difficulty: {question_level}. Mix conceptual and "
-                    "fact-based questions. Cite the supporting PDF pages for each answer.",
-                    st.session_state.chunks,
-                )
-                st.markdown(answer)
-            except Exception as exc:
-                st.error(f"Question generation failed: {exc}")
+Run:
+    streamlit run app.py
 
-with guide_tab:
-    st.subheader("Personalized study guide")
-    guide_focus = st.text_input(
-        "Optional topic to focus on", placeholder="e.g. Chapter 2: Data Structures"
-    )
-    if st.button("Build study guide", type="primary", key="make_guide"):
-        with st.spinner("Organizing your study guide..."):
-            try:
-                focus_text = f" Focus especially on: {guide_focus}." if guide_focus.strip() else ""
-                answer = ask_gemini(
-                    gemini_client,
-                    model_name,
-                    "Create an organized study guide with: learning objectives, topic-by-topic "
-                    "explanations, key definitions, important facts/formulas, common mistakes, "
-                    "and a short revision checklist." + focus_text
-                    + " Cite source pages throughout.",
-                    st.session_state.chunks,
-                )
-                st.markdown(answer)
-            except Exception as exc:
-                st.error(f"Study guide generation failed: {exc}")
+Required secret:
+    GEMINI_API_KEY = "your-key"
+Optional:
+    GEMINI_MODEL = "gemini-3.8-flash"
+"""
 
-with notes_tab:
-    st.subheader("Generate study notes")
-    notes_style = st.radio(
-        "Choose note length", ["Short notes", "Detailed notes"], horizontal=True
-    )
-    if st.button("Generate notes", type="primary", key="make_notes"):
-        with st.spinner("Writing your notes..."):
-            try:
-                answer = ask_gemini(
-                    gemini_client,
-                    model_name,
-                    f"Create {notes_style.lower()} from all uploaded PDFs. "
-                    "Use clear headings, bullet points, definitions, and examples only "
-                    "when supported by the documents. Add page citations.",
-                    st.session_state.chunks,
-                )
-                st.markdown(answer)
-            except Exception as exc:
-                st.error(f"Notes generation failed: {exc}")
+from __future__ import annotations
 
-with quiz_tab:
-    st.subheader("Test your knowledge")
-    quiz_count = st.slider("Number of MCQs", 5, 20, 10, key="quiz_count")
-    quiz_level = st.selectbox(
-        "Quiz difficulty", ["Easy", "Medium", "Hard", "Mixed"], key="quiz_level"
-    )
-    if st.button("Generate MCQ quiz", type="primary", key="make_quiz"):
-        with st.spinner("Generating your quiz..."):
-            try:
-                answer = ask_gemini(
-                    gemini_client,
-                    model_name,
-                    f"Create {quiz_count} multiple-choice questions at {quiz_level.lower()} "
-                    "difficulty. Each question must have exactly four options (A-D), one "
-                    "correct answer, a brief explanation, and a source page citation. "
-                    "Put a separate answer key at the end. Ensure questions are based only "
-                    "on the supplied documents.",
-                    st.session_state.chunks,
-                )
-                st.markdown(answer)
-            except Exception as exc:
-                st.error(f"Quiz generation failed: {exc}")
+import os
+import re
+from dataclasses import dataclass
+from typing import Iterable
 
-st.divider()
-st.caption(
-    "StudySpace uses keyword-based section retrieval, not a guaranteed full-text search. "
-    "Always verify important answers against the cited PDF pages."
-)
+import streamlit as st
+from pypdf import PdfReader
+from google import genai
+from google.genai import types
+
+
+# ----------------------------- Configuration -----------------------------
+
+APP_TITLE = "StudySpace"
+DEFAULT_MODEL = "gemini-3.8-flash"
+MAX_FILE_MB = 25
+MAX_FILES = 10
+MAX_PAGES_PER_FILE = 500
+CHUNK_CHARS = 7_000
+MAX_CONTEXT_CHARS = 55_000
+MAX_RETRIEVED_CHUNKS = 9
+
+
+@dataclass
+class DocumentChunk:
+    """A searchable piece of text with a precise PDF page reference."""
+
+    filename: str
+    page_number: int
+    text: str
+
+
+# ------------------------------- PDF tools --------------------------------
+
+def extract_pdf(uploaded_file, filename: str | None = None) -> tuple[list[DocumentChunk], int]:
+    """Extract text page by page so generated answers can cite page numbers."""
+    source_filename = filename or getattr(uploaded_file, "name", "uploaded.pdf")
+    reader = PdfReader(uploaded_file)
+    if reader.is_encrypted:
+        try:
+            if not reader.decrypt(""):
+                raise ValueError("This PDF is password-protected.")
+        except Exception as exc:
+            raise ValueError("This PDF is password-protected or cannot be opened.") from exc
+
+    if len(reader.pages) == 0:
+        raise ValueError("This PDF contains no pages.")
+    if len(reader.pages) > MAX_PAGES_PER_FILE:
+        raise ValueError(
+            f"This PDF has {len(reader.pages)} pages. The limit is "
+            f"{MAX_PAGES_PER_FILE} pages per file."
+        )
+
+    chunks: list[DocumentChunk] = []
+    extracted_chars = 0
+
+    for page_index, page in enumerate(reader.pages, start=1):
+        try:
+            page_text = page.extract_text() or ""
+        except Exception:
+            page_text = ""
+
+        page_text = re.sub(r"[ \t]+", " ", page_text)
+        page_text = re.sub(r"\n{3,}", "\n\n", page_text).strip()
+        if not page_text:
+            continue
+
+        extracted_chars += len(page_text)
+        # Keep every chunk tied to its original page for citations.
+        for start in range(0, len(page_text), CHUNK_CHARS):
+            piece = page_text[start : start + CHUNK_CHARS].strip()
+            if piece:
+                chunks.append(
+                    DocumentChunk(
+                        filename=source_filename,
+                        page_number=page_index,
+                        text=piece,
+                    )
+                )
+
+    if not chunks:
+        raise ValueError(
