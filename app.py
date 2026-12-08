@@ -1,5 +1,6 @@
+""" 
  an AI study assistant for your PDF documents.
-
+"""                      
 Run:
     streamlit run app.py
 
