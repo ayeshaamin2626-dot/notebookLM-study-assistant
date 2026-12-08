@@ -1,4 +1,4 @@
-"""
+
 StudySpace — an AI study assistant for your PDF documents.
 
 Run:
@@ -7,7 +7,7 @@ Run:
 Required secret:
     GEMINI_API_KEY = "your-key"
 Optional:
-    GEMINI_MODEL = "gemini-3.8-flash"
+    GEMINI_MODEL = "gemini-3.6-flash"
 """
 
 from __future__ import annotations
